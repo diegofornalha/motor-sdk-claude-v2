@@ -1,3 +1,4 @@
+require('dotenv').config();
 const express = require('express');
 const http = require('http');
 const socketIo = require('socket.io');
@@ -9,6 +10,8 @@ const { v4: uuidv4 } = require('uuid');
 const { query } = require('@anthropic-ai/claude-code');
 const SessionContextManager = require('./sessionContext');
 const HealthChecker = require('./services/health-checker');
+const ManagedAgentsService = require('./services/managed-agents');
+const AgentRegistry = require('./services/agent-registry');
 
 
 
@@ -143,14 +146,23 @@ const sessionContextManager = new SessionContextManager();
 // Initialize Health Checker
 const healthChecker = new HealthChecker();
 
+// Initialize Managed Agents (cloud mode)
+const managedAgents = new ManagedAgentsService();
+const agentRegistry = new AgentRegistry();
+
+// Cloud session mapping: localSessionId -> cloudSessionId
+const cloudSessions = new Map();
+
 // Initialize all systems
 async function initializeSystem() {
   console.log('🚀 Initializing Chat Server Systems...');
 
   try {
     console.log('📋 System Status:');
-    console.log('  Session Context: ✅ Active\n');
-    
+    console.log('  Session Context: ✅ Active');
+    console.log(`  Managed Agents: ${managedAgents.isAvailable() ? '☁️ Available' : '⚠️ No API key'}`);
+    console.log(`  Agent Registry: ${agentRegistry.list().length} agents registered\n`);
+
   } catch (error) {
     console.error('❌ System initialization error:', error);
   }
@@ -720,6 +732,422 @@ function detectTaskType(message) {
   return 'general_query';
 }
 
+// ══════════════════════════════════════════════
+// MANAGED AGENTS — REST Endpoints
+// ══════════════════════════════════════════════
+
+// ── Agent Registry (local CRUD) ──
+
+app.post('/api/agents', express.json(), async (req, res) => {
+  try {
+    const { name, model, system, tools, mcpServers, skills, mode, description } = req.body;
+    if (!name) return res.status(400).json({ error: 'name is required' });
+
+    let cloudAgentId = null;
+    let environmentId = req.body.environmentId || null;
+
+    // If cloud mode, also create on Anthropic API
+    if (mode === 'cloud' && managedAgents.isAvailable()) {
+      const cloudAgent = await managedAgents.createAgent({
+        name, model: model || 'claude-sonnet-4-6', system,
+        tools: tools || [{ type: 'agent_toolset_20260401' }],
+        mcpServers, skills, description
+      });
+      cloudAgentId = cloudAgent.id;
+
+      // Auto-create environment if not provided
+      if (!environmentId) {
+        const env = await managedAgents.createEnvironment({
+          name: `env-${name}-${Date.now()}`,
+          networking: { type: 'unrestricted' }
+        });
+        environmentId = env.id;
+      }
+    }
+
+    const agent = agentRegistry.register({
+      name, model, system, tools, mcpServers, skills,
+      mode: mode || 'local', cloudAgentId, environmentId, description
+    });
+
+    res.json({ success: true, agent });
+  } catch (error) {
+    console.error('❌ Create agent error:', error.message);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/agents', (req, res) => {
+  res.json({ agents: agentRegistry.list() });
+});
+
+app.get('/api/agents/:id', (req, res) => {
+  const agent = agentRegistry.get(req.params.id);
+  if (!agent) return res.status(404).json({ error: 'Agent not found' });
+  res.json(agent);
+});
+
+app.put('/api/agents/:id', express.json(), async (req, res) => {
+  try {
+    const agent = agentRegistry.get(req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+
+    // If cloud agent, update on API too
+    if (agent.mode === 'cloud' && agent.cloudAgentId && managedAgents.isAvailable()) {
+      const { system, tools, skills, mcpServers, description } = req.body;
+      const updateFields = {};
+      if (system !== undefined) updateFields.system = system;
+      if (tools !== undefined) updateFields.tools = tools;
+      if (skills !== undefined) updateFields.skills = skills;
+      if (mcpServers !== undefined) updateFields.mcp_servers = mcpServers;
+      if (description !== undefined) updateFields.description = description;
+
+      if (Object.keys(updateFields).length > 0) {
+        const cloudAgent = await managedAgents.getAgent(agent.cloudAgentId);
+        await managedAgents.updateAgent(agent.cloudAgentId, { version: cloudAgent.version, ...updateFields });
+      }
+    }
+
+    const updated = agentRegistry.update(req.params.id, req.body);
+    res.json({ success: true, agent: updated });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.delete('/api/agents/:id', async (req, res) => {
+  try {
+    const agent = agentRegistry.get(req.params.id);
+    if (agent?.mode === 'cloud' && agent.cloudAgentId && managedAgents.isAvailable()) {
+      await managedAgents.archiveAgent(agent.cloudAgentId).catch(() => {});
+    }
+    const deleted = agentRegistry.delete(req.params.id);
+    res.json({ success: deleted });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ── Cloud Environments ──
+
+app.post('/api/environments', express.json(), async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available (no API key)' });
+  try {
+    const env = await managedAgents.createEnvironment(req.body);
+    res.json({ success: true, environment: env });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/environments', async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+  try {
+    const envs = await managedAgents.listEnvironments();
+    res.json(envs);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ── Cloud Sessions ──
+
+app.post('/api/sessions/cloud', express.json(), async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+  try {
+    const { agentId, environmentId, vaultIds, resources, title } = req.body;
+    const agent = agentRegistry.get(agentId);
+    if (!agent?.cloudAgentId) return res.status(400).json({ error: 'Agent has no cloud ID' });
+
+    const session = await managedAgents.createSession({
+      agentId: agent.cloudAgentId,
+      environmentId: environmentId || agent.environmentId,
+      vaultIds, resources, title
+    });
+
+    cloudSessions.set(session.id, { agentId, createdAt: Date.now() });
+    res.json({ success: true, session });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/sessions/cloud', async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+  try {
+    const sessions = await managedAgents.listSessions();
+    res.json(sessions);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/sessions/:sessionId/events', async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+  try {
+    const events = await managedAgents.listEvents(req.params.sessionId);
+    res.json(events);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ── Files API ──
+
+const fileUpload = multer({ dest: 'uploads/cloud/' });
+
+app.post('/api/files', fileUpload.single('file'), async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+  if (!req.file) return res.status(400).json({ error: 'No file provided' });
+  try {
+    const result = await managedAgents.uploadFile(req.file.path);
+    res.json({ success: true, file: result });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/files', async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+  try {
+    const files = await managedAgents.listFiles(req.query.scope_id);
+    res.json(files);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/files/:fileId/download', async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+  try {
+    const data = await managedAgents.downloadFile(req.params.fileId);
+    res.send(data);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ── Vaults & Credentials ──
+
+app.post('/api/vaults', express.json(), async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+  try {
+    const vault = await managedAgents.createVault(req.body);
+    res.json({ success: true, vault });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/vaults', async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+  try {
+    const vaults = await managedAgents.listVaults();
+    res.json(vaults);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/vaults/:vaultId/credentials', express.json(), async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+  try {
+    const cred = await managedAgents.addCredential(req.params.vaultId, req.body);
+    res.json({ success: true, credential: cred });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ── SSE streaming endpoint para cloud sessions ──
+
+app.get('/api/sessions/:sessionId/stream', async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const send = (data) => res.write(`data: ${JSON.stringify(data)}\n\n`);
+
+  try {
+    const stream = managedAgents.streamEvents(req.params.sessionId);
+    for await (const event of stream) {
+      send(event);
+      if (event.type === 'session.status_idle' && event.stop_reason?.type === 'end_turn') break;
+    }
+    res.write('data: [DONE]\n\n');
+    res.end();
+  } catch (error) {
+    send({ type: 'error', error: error.message });
+    res.end();
+  }
+});
+
+// ── Agent versions ──
+
+app.get('/api/agents/:cloudAgentId/versions', async (req, res) => {
+  if (!managedAgents.isAvailable()) return res.status(503).json({ error: 'Cloud mode not available' });
+  try {
+    const versions = await managedAgents.listAgentVersions(req.params.cloudAgentId);
+    res.json(versions);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ══════════════════════════════════════════════
+// Cloud message handler (Managed Agents API)
+// ══════════════════════════════════════════════
+
+async function handleCloudMessage(socket, { message, sessionId, agent }) {
+  const cloudSessionId = sessionId;
+
+  // Ensure cloud session exists
+  let activeSessionId = cloudSessions.get(cloudSessionId)?.cloudSessionId;
+  if (!activeSessionId) {
+    try {
+      const session = await managedAgents.createSession({
+        agentId: agent.cloudAgentId,
+        environmentId: agent.environmentId,
+        title: message.substring(0, 50)
+      });
+      activeSessionId = session.id;
+      cloudSessions.set(cloudSessionId, { cloudSessionId: activeSessionId, agentId: agent.id, createdAt: Date.now() });
+    } catch (err) {
+      socket.emit('error', { error: `Failed to create cloud session: ${err.message}`, sessionId });
+      return;
+    }
+  }
+
+  socket.emit('typing_start');
+  socket.emit('processing_step', {
+    sessionId, step: 'sending',
+    message: 'Enviando para Managed Agent...',
+    timestamp: Date.now()
+  });
+
+  try {
+    // Open stream first, then send message
+    const stream = managedAgents.streamEvents(activeSessionId);
+
+    await managedAgents.sendMessage(activeSessionId, message);
+
+    let fullText = '';
+    const eventsById = {};
+
+    for await (const event of stream) {
+      eventsById[event.id] = event;
+
+      switch (event.type) {
+        case 'agent.message':
+          for (const block of (event.content || [])) {
+            if (block.type === 'text') {
+              fullText += block.text;
+              socket.emit('message_stream', {
+                sessionId, content: block.text, fullContent: fullText
+              });
+            }
+          }
+          break;
+
+        case 'agent.thinking':
+          socket.emit('processing_step', {
+            sessionId, step: 'thinking',
+            message: 'Claude esta pensando...',
+            timestamp: Date.now()
+          });
+          break;
+
+        case 'agent.tool_use':
+          socket.emit('processing_step', {
+            sessionId, step: 'tool_use',
+            message: `Executando ${event.name || 'ferramenta'}`,
+            data: { toolName: event.name, toolInput: event.input },
+            timestamp: Date.now()
+          });
+          break;
+
+        case 'agent.tool_result':
+          socket.emit('processing_step', {
+            sessionId, step: 'tool_result',
+            message: 'Resultado recebido',
+            timestamp: Date.now()
+          });
+          break;
+
+        case 'agent.custom_tool_use':
+          socket.emit('custom_tool_request', {
+            sessionId: cloudSessionId,
+            cloudSessionId: activeSessionId,
+            toolUseId: event.id,
+            toolName: event.name,
+            input: event.input
+          });
+          break;
+
+        case 'session.status_running':
+          socket.emit('typing_start');
+          break;
+
+        case 'session.status_idle': {
+          const stopReason = event.stop_reason;
+          if (stopReason?.type === 'requires_action') {
+            socket.emit('tool_confirmation_request', {
+              sessionId: cloudSessionId,
+              cloudSessionId: activeSessionId,
+              eventIds: stopReason.event_ids
+            });
+          } else if (stopReason?.type === 'end_turn') {
+            socket.emit('typing_end');
+            socket.emit('message_complete', {
+              id: uuidv4(),
+              type: 'assistant',
+              content: fullText || '(sem resposta)',
+              sessionId,
+              timestamp: Date.now(),
+              mode: 'cloud'
+            });
+            break;
+          }
+          break;
+        }
+
+        case 'session.error':
+          socket.emit('error', {
+            error: event.error?.message || 'Cloud session error',
+            sessionId
+          });
+          break;
+
+        case 'span.model_request_end':
+          if (event.model_usage) {
+            socket.emit('processing_step', {
+              sessionId, step: 'usage',
+              message: 'Tokens processados',
+              data: event.model_usage,
+              timestamp: Date.now()
+            });
+          }
+          break;
+      }
+
+      // Break on idle end_turn
+      if (event.type === 'session.status_idle' && event.stop_reason?.type === 'end_turn') {
+        break;
+      }
+    }
+  } catch (error) {
+    console.error('❌ Cloud message error:', error.message);
+    socket.emit('typing_end');
+    socket.emit('error', {
+      error: `Cloud error: ${error.message}`,
+      sessionId
+    });
+  }
+}
+
 // Socket.IO connection handling
 io.on('connection', (socket) => {
   logger.info('Client connected:', socket.id);
@@ -742,6 +1170,36 @@ io.on('connection', (socket) => {
         message: 'Mensagem cancelada.',
         timestamp: Date.now()
       });
+    }
+  });
+
+  // ── Cloud mode: Custom tool response ──
+  socket.on('custom_tool_response', async ({ cloudSessionId, toolUseId, result }) => {
+    if (!managedAgents.isAvailable() || !cloudSessionId) return;
+    try {
+      await managedAgents.sendCustomToolResult(cloudSessionId, toolUseId, result);
+    } catch (err) {
+      socket.emit('error', { error: `Custom tool response failed: ${err.message}` });
+    }
+  });
+
+  // ── Cloud mode: Tool confirmation ──
+  socket.on('tool_confirmation_response', async ({ cloudSessionId, eventId, result, denyMessage }) => {
+    if (!managedAgents.isAvailable() || !cloudSessionId) return;
+    try {
+      await managedAgents.sendToolConfirmation(cloudSessionId, eventId, result, denyMessage);
+    } catch (err) {
+      socket.emit('error', { error: `Tool confirmation failed: ${err.message}` });
+    }
+  });
+
+  // ── Cloud mode: Interrupt ──
+  socket.on('interrupt_cloud', async ({ cloudSessionId }) => {
+    if (!managedAgents.isAvailable() || !cloudSessionId) return;
+    try {
+      await managedAgents.sendInterrupt(cloudSessionId);
+    } catch (err) {
+      socket.emit('error', { error: `Interrupt failed: ${err.message}` });
     }
   });
 
@@ -789,7 +1247,19 @@ io.on('connection', (socket) => {
         sessionId: sessionId,
         hasSystemPrompt: !!systemPrompt
       });
-      
+
+      // ── DUAL MODE: Check if this should use cloud agent ──
+      const agentId = data.agentId;
+      if (agentId) {
+        const agent = agentRegistry.get(agentId);
+        if (agent?.mode === 'cloud' && agent.cloudAgentId && managedAgents.isAvailable()) {
+          logger.info('☁️ Routing to cloud agent:', agent.name);
+          await handleCloudMessage(socket, { message, sessionId: sessionId || uuidv4(), agent });
+          return;
+        }
+      }
+      // ── END DUAL MODE ──
+
       // Generate session ID if not provided
       const currentSessionId = sessionId || uuidv4();
       
